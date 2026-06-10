@@ -105,6 +105,11 @@ class PromptsListEndpointTests(unittest.TestCase):
         self.assertIn("topic", arg_names)
         self.assertIn("style", arg_names)
 
+    def test_prompts_list_accepts_pagination_params(self):
+        srv = McpServer("t")
+        result = call_rpc(srv, "prompts/list", cursor="next", _meta={"progressToken": 1})
+        assert_schema(result, PROMPTS_LIST_RESULT_SCHEMA)
+
 
 class ResourcesListEndpointTests(unittest.TestCase):
     def test_empty_resources_list_shape(self):
@@ -130,6 +135,21 @@ class ResourcesListEndpointTests(unittest.TestCase):
         result = call_rpc(srv, "resources/list")
         assert_schema(result, RESOURCES_LIST_RESULT_SCHEMA)
         self.assertTrue(any(r["uri"] == "test://readme" for r in result["resources"]))
+
+    def test_resources_list_accepts_pagination_params(self):
+        srv = McpServer("t")
+        result = call_rpc(srv, "resources/list", cursor="next", _meta={"progressToken": 1})
+        assert_schema(result, RESOURCES_LIST_RESULT_SCHEMA)
+
+    def test_resource_templates_list_accepts_pagination_params(self):
+        srv = McpServer("t")
+        result = call_rpc(
+            srv,
+            "resources/templates/list",
+            cursor="next",
+            _meta={"progressToken": 1},
+        )
+        assert_schema(result, RESOURCE_TEMPLATES_LIST_RESULT_SCHEMA)
 
 
 class NotificationEndpointsTests(unittest.TestCase):
