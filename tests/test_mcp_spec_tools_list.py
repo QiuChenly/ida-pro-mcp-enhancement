@@ -121,6 +121,15 @@ class ToolsListSpecComplianceTests(unittest.TestCase):
     def test_tools_list_response_matches_mcp_schema(self):
         assert_schema({"tools": self.tools}, TOOLS_LIST_RESULT_SCHEMA)
 
+    def test_tools_list_accepts_pagination_params(self):
+        result = call_rpc(
+            self.srv,
+            "tools/list",
+            cursor="next",
+            _meta={"progressToken": 1},
+        )
+        assert_schema(result, TOOLS_LIST_RESULT_SCHEMA)
+
     def test_every_tool_matches_mcp_tool_schema(self):
         for tool in self.tools:
             with self.subTest(name=tool.get("name")):
