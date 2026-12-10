@@ -71,6 +71,21 @@ _BOUND_HOST: str = ""
 _BOUND_PORT: int = 0
 
 
+def _start_cache(session_id: str) -> None:
+    """为当前 IDB 启动 SQLite 索引缓存写者（headless worker）。
+
+    缓存是纯加速层，任何异常都应被吞掉，避免影响 worker 主流程。
+    """
+    try:
+        from .ida_mcp import cache
+
+        idb_path = cache.paths.get_current_idb_path()
+        if idb_path:
+            cache.writer.install(idb_path, session_id=session_id)
+    except Exception:
+        logger.exception("Failed to start SQLite index cache (continuing without it)")
+
+
 def _register_in_discovery(host: str, port: int, input_path: Path) -> None:
     global _REGISTERED_PORT
     try:
@@ -250,6 +265,8 @@ def main():
         session_id = session_manager.open_binary(resolved, run_auto_analysis=True)
         logger.info("Initial session created: %s", session_id)
         _register_in_discovery(args.host, args.port, resolved)
+        # 安装 SQLite 静态索引缓存（headless worker）。缓存失败不影响服务。
+        _start_cache(session_id)
     else:
         logger.info(
             "No initial binary specified. Use idb_open() to load binaries dynamically."
@@ -336,6 +353,13 @@ def main():
     finally:
         # Reached once the pump stops: signal handler, watchdog, or an error.
         logger.info("Server loop exited; cleaning up")
+        # 先停缓存：flush 并释放写权，再去关闭 IDA 会话
+        try:
+            from .ida_mcp import cache
+
+            cache.writer.shutdown()
+        except Exception:
+            logger.exception("cache shutdown failed")
         _PUMP.stop()
         try:
             MCP_SERVER.stop()

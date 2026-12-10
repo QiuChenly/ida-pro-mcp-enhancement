@@ -260,7 +260,6 @@ def export_name_resource(name: Annotated[str, "Export name"]) -> dict:
         ordinal = compat.get_entry_ordinal(i)
         ea = compat.get_entry(ordinal)
         entry_name = compat.get_entry_name(ordinal)
-
         if entry_name == name:
             return {
                 "addr": hex(ea),

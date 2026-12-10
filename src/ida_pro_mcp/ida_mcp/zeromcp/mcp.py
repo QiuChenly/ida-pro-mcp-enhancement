@@ -794,6 +794,8 @@ class McpServer:
         self.registry.methods["resources/list"] = self._mcp_resources_list
         self.registry.methods["resources/templates/list"] = self._mcp_resource_templates_list
         self.registry.methods["resources/read"] = self._mcp_resources_read
+        self.registry.methods["resources/subscribe"] = self._mcp_resources_subscribe
+        self.registry.methods["resources/unsubscribe"] = self._mcp_resources_unsubscribe
         self.registry.methods["prompts/list"] = self._mcp_prompts_list
         self.registry.methods["prompts/get"] = self._mcp_prompts_get
         self.registry.methods["notifications/initialized"] = self._mcp_notifications_initialized
@@ -1004,12 +1006,16 @@ class McpServer:
         return {
             "protocolVersion": getattr(self._protocol_version, "data", protocolVersion),
             "capabilities": {
-                "tools": {},
+                "tools": {
+                    "listChanged": True,  # 支持动态工具列表更新通知
+                },
                 "resources": {
                     "subscribe": False,
-                    "listChanged": False,
+                    "listChanged": True,  # 支持动态资源列表更新通知
                 },
-                "prompts": {},
+                "prompts": {
+                    "listChanged": True,  # 支持动态提示列表更新通知
+                },
             },
             "serverInfo": {
                 "name": self.name,
@@ -1017,7 +1023,7 @@ class McpServer:
             },
         }
 
-    def _mcp_tools_list(self, _meta: dict | None = None) -> dict:
+    def _mcp_tools_list(self, cursor: str | None = None, _meta: dict | None = None) -> dict:
         """MCP tools/list method"""
         enabled = getattr(self._enabled_extensions, "data", set())
         tools = []
@@ -1093,7 +1099,7 @@ class McpServer:
             )
         # Notifications don't return a response
 
-    def _mcp_resources_list(self, _meta: dict | None = None) -> dict:
+    def _mcp_resources_list(self, cursor: str | None = None, _meta: dict | None = None) -> dict:
         """MCP resources/list method - returns static resources only (no URI parameters)"""
         resources = []
         for func_name, func in self.resources.methods.items():
@@ -1112,7 +1118,7 @@ class McpServer:
 
         return {"resources": resources}
 
-    def _mcp_resource_templates_list(self, _meta: dict | None = None) -> dict:
+    def _mcp_resource_templates_list(self, cursor: str | None = None, _meta: dict | None = None) -> dict:
         """MCP resources/templates/list method - returns parameterized resource templates"""
         templates = []
         for func_name, func in self.resources.methods.items():
@@ -1188,7 +1194,15 @@ class McpServer:
             "isError": True,
         }
 
-    def _mcp_prompts_list(self, _meta: dict | None = None) -> dict:
+    def _mcp_resources_subscribe(self, uri: str, _meta: dict | None = None) -> dict:
+        """MCP resources/subscribe method - acknowledge subscription (no-op for static resources)"""
+        return {}
+
+    def _mcp_resources_unsubscribe(self, uri: str, _meta: dict | None = None) -> dict:
+        """MCP resources/unsubscribe method - acknowledge unsubscription (no-op for static resources)"""
+        return {}
+
+    def _mcp_prompts_list(self, cursor: str | None = None, _meta: dict | None = None) -> dict:
         """MCP prompts/list method"""
         return {
             "prompts": [

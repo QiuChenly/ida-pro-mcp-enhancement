@@ -23,7 +23,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Thread
 from typing import Annotated, Any, TypedDict
 
 
@@ -793,7 +793,8 @@ class IdalibSupervisor:
             "port": launched["port"],
             "pid": launched.get("pid"),
             "binary": launched.get("binary", Path(resolved_path).name),
-            "idb_path": resolved_path,
+            # 使用注册信息中的真实 IDB 路径，便于按 .i64 匹配已有实例
+            "idb_path": launched.get("idb_path") or resolved_path,
         }
         with self._lock:
             existing = self.path_to_session.get(self._path_key(resolved_path))
@@ -857,12 +858,9 @@ class IdalibSupervisor:
                         resolved,
                     )
                     return session
-                if mode == "force_gui":
-                    # Drop the lock so the long-running subprocess launch + poll
-                    # doesn't block other supervisor operations.
-                    break_for_launch = True
-                else:
-                    break_for_launch = False
+                # Drop the lock so the long-running subprocess launch + poll
+                # doesn't block other supervisor operations.
+                break_for_launch = True
             else:
                 break_for_launch = False
                 # Headless modes never look at GUI instances. Try to attach
@@ -897,7 +895,7 @@ class IdalibSupervisor:
                 timeout=open_timeout,
             )
             if isinstance(opened, dict) and opened.get("error"):
-                raise RuntimeError(str(opened["error"]))
+                raise RuntimeError(_describe_open_error(str(opened["error"])))
         except TimeoutError:
             self._terminate_worker(worker)
             winner = self._concurrent_session_for_path(resolved)
@@ -1005,7 +1003,7 @@ class IdalibSupervisor:
                 },
             )
             if isinstance(opened, dict) and opened.get("error"):
-                raise RuntimeError(str(opened["error"]))
+                raise RuntimeError(_describe_open_error(str(opened["error"])))
         except Exception:
             self._terminate_worker(worker)
             self._cleanup_partial_database(resolved, preserve=preexisting_parts)
@@ -1215,13 +1213,23 @@ class IdalibSupervisor:
     # ------------------------------------------------------------------
 
     def worker_tools(self) -> list[dict]:
-        cache_key = tuple(sorted(getattr(self.mcp._enabled_extensions, "data", set())))
+        # 预热的工具表对任何会话都相同（worker 工具集是静态的），统一用预热键，
+        # 避免按会话区分导致 tools/list 每次都同步在当前会话上做 RPC
+        cache_key = ("__constrained__",)
         with self._lock:
             cached = self._tools_cache.get(cache_key)
             if cached is not None:
                 return copy.deepcopy(cached)
-        worker = self._schema_or_idle_worker()
-        response = self._worker_rpc(worker, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        # 优先向已接入的会话（GUI/worker）取工具表，没有会话时才拉起 schema worker，
+        # 避免 GUI 模式下为拿工具表额外起一个 headless 进程
+        with self._lock:
+            target = next(
+                (s for s in self.sessions.values() if self._session_is_usable(s)),
+                None,
+            )
+        if target is None:
+            target = self._schema_or_idle_worker()
+        response = self._worker_rpc(target, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = response.get("result", {}).get("tools", [])
         filtered = [t for t in tools if t.get("name") not in IDB_MANAGEMENT_TOOLS]
         injected = [self._inject_database_arg(t) for t in filtered]
@@ -1257,6 +1265,18 @@ class IdalibSupervisor:
 mcp = McpServer("ida-pro-mcp")
 supervisor: IdalibSupervisor | None = None
 _original_dispatch = mcp.registry.dispatch
+
+
+def _describe_open_error(message: str) -> str:
+    """给 worker 的打开失败信息补充可操作提示。"""
+    # 该目录下的 core 文件没有许可证标记时，idalib 拒绝运行该库；
+    # 明确提示用户要么先用 GUI 打开一次（会写入 .i64 标记），要么走 GUI 模式
+    if "License not yet accepted" in message:
+        message += (
+            "（该文件所属目录尚无已接受许可证的 .i64；请先用 IDA GUI 打开一次"
+            "该二进制接受许可，或改用 open_binary(mode=\"gui\")）"
+        )
+    return message
 
 
 def _require_supervisor() -> IdalibSupervisor:
@@ -1364,11 +1384,78 @@ def databases_resource() -> dict:
     return {"databases": databases, "count": len(databases)}
 
 
+@mcp.tool
+def open_binary(
+    path: Annotated[str, "Path to the binary (or existing IDB) to analyze"],
+    mode: Annotated[
+        str, "headless = idalib worker (no GUI); gui = launch/adopt an IDA GUI instance"
+    ] = "headless",
+) -> dict:
+    """Open and analyze a binary when no IDA instance is running yet.
+
+    headless: spawns an idalib worker via the supervisor (no GUI window shown).
+    gui: launches an IDA GUI with `-A` (autonomous/silent) and adopts it.
+    """
+    sup = _require_supervisor()
+    if mode not in ("headless", "gui"):
+        return {"error": f"Unknown mode: {mode!r}. Expected 'headless' or 'gui'."}
+    if mode == "gui":
+        # 复用 supervisor 的 GUI 路径：已有实例则接管，否则以 -A 拉起并等待注册
+        opened = sup.open_session(path, mode="prefer_gui")
+        return {
+            "success": True,
+            "session": opened.to_dict(),
+            "message": f"Binary opened in IDA GUI: {opened.filename} ({opened.session_id})",
+        }
+    opened = sup.open_session(path, mode="prefer_headless")
+    return {
+        "success": True,
+        "session": opened.to_dict(),
+        "message": f"Binary opened headless: {opened.filename} ({opened.session_id})",
+    }
+
+
+def _prime_worker_tools_background() -> None:
+    """后台预热 worker 工具表缓存，避免首次 tools/list 阻塞在拉起进程上。"""
+    sup = _require_supervisor()
+
+    def _prime() -> None:
+        try:
+            sup.worker_tools()
+        except Exception as e:
+            logger.info("worker tools cache warmup failed: %s", e)
+
+    Thread(target=_prime, daemon=True, name="mcp-tools-warmup").start()
+
+
+def _local_tools_snapshot() -> tuple[list[dict[str, Any]], set[str]]:
+    """返回本地工具 schema 列表与名称集合（每次调用时生成）。
+
+    调用时现取而非模块加载时快照：本进程的工具集是静态的，而模块导入发生在
+    全部 @mcp.tool 注册之前，提前快照会漏掉 open_binary 等本地工具。
+    """
+    return [
+        mcp._generate_tool_schema(n, f) for n, f in mcp.tools.methods.items()
+    ], set(mcp.tools.methods)
+
+
 def _handle_tools_list(request_obj: dict[str, Any]) -> dict[str, Any]:
     sup = _require_supervisor()
-    local_tools = mcp._mcp_tools_list().get("tools", [])
-    worker_tools = sup.worker_tools()
+    local_tools, local_names = _local_tools_snapshot()
+    # 单个 worker 拉起失败不应让整个工具列表不可用（否则 IDA 未就绪时客户端丢工具）
+    try:
+        worker_tools = sup.worker_tools()
+    except Exception as e:
+        logger.warning("worker tools/list failed, returning local tools only: %s", e)
+        worker_tools = []
+    # worker 侧同样注册了 open_binary（需要 database 参数），以本地实现为准
+    worker_tools = [t for t in worker_tools if t.get("name") not in local_names]
     return _jsonrpc_result(request_obj.get("id"), {"tools": worker_tools + local_tools})
+
+
+def _jsonrpc_tool_error(request_id: Any, message: str) -> dict | None:
+    """构造 tools/call 错误结果（isError=true），供调用方直接展示 message。"""
+    return _jsonrpc_result(request_id, _call_tool_result({"error": message}, is_error=True))
 
 
 def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
@@ -1377,8 +1464,15 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
     tool_name = params.get("name", "")
     request_id = request_obj.get("id")
 
-    if tool_name in IDB_MANAGEMENT_TOOLS:
-        return _original_dispatch(request_obj)
+    # 本地工具（open_binary / idb_*）自行处理，其余全部转发到对应 worker
+    _, local_names = _local_tools_snapshot()
+    if tool_name in local_names:
+        try:
+            return _original_dispatch(request_obj)
+        except Exception as e:
+            # 本地工具（如 open_binary）失败也要返回 isError 结果，
+            # 不能让异常冒泡成 JSON-RPC 协议错误
+            return _jsonrpc_tool_error(request_id, f"{tool_name} failed: {e}")
 
     arguments = copy.deepcopy(params.get("arguments") or {})
     database = arguments.pop(_DATABASE_ARG, None)
@@ -1472,7 +1566,7 @@ def dispatch_supervisor(request: dict | str | bytes | bytearray) -> dict | None:
     return _original_dispatch(request_obj)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="MCP supervisor for IDA Pro via idalib")
     parser.add_argument("--verbose", "-v", action="store_true", help="Show debug messages")
     parser.add_argument("--stdio", action="store_true", help="Serve MCP over stdio instead of HTTP")
@@ -1493,9 +1587,13 @@ def main() -> None:
         help="Maximum simultaneous idalib worker databases (0 = unlimited, default: 4).",
     )
     parser.add_argument("input_path", type=Path, nargs="?", help="Optional binary to open on startup.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
+    # stdio 模式下 stdout 是 JSON-RPC 通道，日志必须全部走 stderr，否则会混入协议流
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        stream=sys.stderr,
+    )
 
     worker_args: list[str] = []
     if args.verbose:
@@ -1512,6 +1610,8 @@ def main() -> None:
         worker_args=worker_args,
     )
     mcp.registry.dispatch = dispatch_supervisor
+    # 后台预热工具表：首次 tools/list 不必同步等待 worker 拉起/注册
+    _prime_worker_tools_background()
 
     if args.input_path is not None:
         try:

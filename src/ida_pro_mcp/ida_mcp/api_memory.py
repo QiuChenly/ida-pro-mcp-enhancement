@@ -9,6 +9,7 @@ import re
 from typing import Annotated, NotRequired, TypedDict
 import ida_bytes
 import idaapi
+import idc
 
 from .rpc import tool
 from .sync import idasync
@@ -131,10 +132,10 @@ def _parse_int_value(text: str, signed: bool, bits: int) -> int:
 def get_int(
     queries: Annotated[
         list[IntRead] | IntRead,
-        "Integer read requests (ty, addr). ty: i8/u64/i16le/i16be/etc",
+        "整数读取: {addr,ty}。ty 格式: i8/u8/i16le/i16be/u32le/u64。例: {addr:'0x401000',ty:'u32le'}",
     ],
 ) -> list[IntReadResult]:
-    """Read integer values from memory addresses"""
+    """从指定地址按类型读整数。支持有符号(i)无符号(u)、8/16/32/64位、大小端(le/be)。返回 addr,ty,value。"""
     if isinstance(queries, dict):
         queries = [queries]
 
@@ -164,9 +165,12 @@ def get_int(
 @tool
 @idasync
 def get_string(
-    addrs: Annotated[list[str] | str, "Addresses to read strings from"],
+    addrs: Annotated[
+        list[str] | str,
+        "地址，支持 hex/十进制/逗号分隔。例: '0x403000' 或 '0x403000, 0x403010'",
+    ],
 ) -> list[StringReadResult]:
-    """Read strings from memory addresses"""
+    """从地址读取 IDA 识别的字符串(C/宽字符)。返回 addr,value。若该址无字符串则 error。"""
     addrs = normalize_list_input(addrs)
     results = []
 
@@ -200,7 +204,19 @@ def get_global_variable_value_internal(ea: int) -> str:
 
         size = ida_bytes.get_item_size(ea)
         if size == 0:
-            raise IDAError(f"Failed to get type information for variable at {ea:#x}")
+            # Fallback: try idc.get_item_size or read 4 bytes for typical int/bool
+            try:
+                size = idc.get_item_size(ea)
+            except Exception:
+                size = 0
+            if size == 0:
+                # Last resort: assume 4-byte scalar (int32/bool), common for globals
+                try:
+                    return hex(ida_bytes.get_dword(ea))
+                except Exception:
+                    raise IDAError(
+                        f"No type info at {ea:#x}. Use get_bytes with explicit size to read raw bytes."
+                    )
     else:
         size = tif.get_size()
 
@@ -220,10 +236,11 @@ def get_global_variable_value_internal(ea: int) -> str:
 @idasync
 def get_global_value(
     queries: Annotated[
-        list[str] | str, "Global variable addresses or names to read values from"
+        list[str] | str,
+        "全局变量地址或名称。例: '0x403000'、'globalVar'、'isDemoVersion'。按类型解析返回值。",
     ],
 ) -> list[GlobalValueResult]:
-    """Read global variable values by address or symbol name."""
+    """按地址或符号名读取全局变量值。自动识别 hex 地址 vs 名称。需 IDA 已定义该全局类型。"""
     from .utils import looks_like_address
 
     queries = normalize_list_input(queries)

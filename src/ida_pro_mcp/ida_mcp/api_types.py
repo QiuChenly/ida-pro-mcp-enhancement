@@ -1,3 +1,4 @@
+import fnmatch
 from typing import Annotated, Any, TypedDict
 
 import idc
@@ -469,11 +470,22 @@ def read_struct(
     return results
 
 
+def _struct_filter_matches(filter_str: str, type_name: str) -> bool:
+    """Match filter against type name. Supports glob (*?) or substring."""
+    if not type_name:
+        return False
+    f, t = filter_str.lower(), type_name.lower()
+    if "*" in f or "?" in f:
+        return fnmatch.fnmatch(t, f)
+    return f in t
+
+
 @tool
 @idasync
 def search_structs(
     filter: Annotated[
-        str, "Case-insensitive substring to search for in structure names"
+        str,
+        "Case-insensitive search. Use * or ? for glob (e.g. FILE*, *_t). Else substring.",
     ],
 ) -> list[SearchStructResult]:
     """Search local structs/unions by name pattern."""
@@ -484,7 +496,7 @@ def search_structs(
         tif = ida_typeinf.tinfo_t()
         if tif.get_numbered_type(None, ordinal):
             type_name: str = tif.get_type_name()
-            if type_name and filter.lower() in type_name.lower():
+            if type_name and _struct_filter_matches(filter, type_name):
                 if tif.is_udt():
                     udt_data = ida_typeinf.udt_type_data_t()
                     cardinality = 0
@@ -1122,23 +1134,31 @@ def infer_types(
                 )
                 continue
 
+            # No type could be inferred
+            hint = None
+            if not hasattr(ida_hexrays, "guess_tinfo"):
+                hint = "Hex-Rays type inference unavailable (e.g. Hopper or IDA Free)"
             results.append(
                 {
                     "addr": addr,
                     "inferred_type": None,
                     "method": None,
                     "confidence": "none",
+                    "error": hint,
                 }
             )
 
         except Exception as e:
+            err_msg = str(e)
+            if "guess_tinfo" in err_msg or "ida_hexrays" in err_msg.lower():
+                err_msg = f"{err_msg} (Hex-Rays may be unavailable)"
             results.append(
                 {
                     "addr": addr,
                     "inferred_type": None,
                     "method": None,
                     "confidence": "none",
-                    "error": str(e),
+                    "error": err_msg,
                 }
             )
 

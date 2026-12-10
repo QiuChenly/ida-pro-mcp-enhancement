@@ -34,6 +34,7 @@ SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 SERVER_SCRIPT = os.path.join(SCRIPT_DIR, "server.py")
 IDA_PLUGIN_PKG = os.path.join(SCRIPT_DIR, "ida_mcp")
 IDA_PLUGIN_LOADER = os.path.join(SCRIPT_DIR, "ida_mcp.py")
+DISCOVERY_MODULE = os.path.join(IDA_PLUGIN_PKG, "discovery.py")
 IDA_HOST = "127.0.0.1"
 IDA_PORT = 13337
 
@@ -537,6 +538,9 @@ def install_ida_plugin(
     if _install_link_or_copy(IDA_PLUGIN_PKG, pkg_destination):
         installed_items.append(f"package: {pkg_destination}")
 
+    # 扫描并保存 IDA GUI 可执行文件路径（供未打开 IDA 时 launch/open_binary 使用）
+    ida_exe = _detect_and_save_ida_exe()
+
     if not quiet:
         if installed_items or removed_old_plugin:
             print("Installed IDA Pro plugin (IDA restart required)")
@@ -546,6 +550,26 @@ def install_ida_plugin(
                 print(f"  {item}")
         else:
             print("Skipping IDA plugin installation (already up to date)")
+        if ida_exe:
+            print(f"Detected IDA executable: {ida_exe}")
+        else:
+            print("Warning: could not detect a launchable IDA binary; set IDA_MCP_IDA_EXE")
+
+
+def _detect_and_save_ida_exe() -> str | None:
+    """扫描安装目录中的 IDA GUI 可执行文件并写入安装状态文件。
+
+    discovery.py 不依赖 idaapi，因此按文件路径加载，避免触发 ida_mcp 包的
+    __init__（它会导入 sync → idaapi，在安装进程里不存在）。
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_ida_mcp_discovery_install", DISCOVERY_MODULE)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.save_detected_ida_exe()
 
 
 def _resolve_transport(value: str) -> str:
@@ -565,7 +589,9 @@ def _get_install_transport(*, uninstall: bool, args, interactive: bool) -> str |
     if args.transport is not None:
         return _resolve_transport(args.transport)
     if not interactive:
-        return "streamable-http"
+        # 非交互安装默认 stdio：客户端自己启动 server 进程，IDA 未打开时
+        # 也能调用 open_binary 拉起实例；http 直连只能连已运行的 GUI
+        return "stdio"
 
     choice = interactive_choose(
         ["Streamable HTTP (recommended)", "stdio", "SSE"],

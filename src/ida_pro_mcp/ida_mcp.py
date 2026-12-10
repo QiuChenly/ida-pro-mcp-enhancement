@@ -4,6 +4,7 @@ This file serves as the entry point for IDA Pro's plugin system.
 It loads the actual implementation from the ida_mcp package.
 """
 
+import os
 import sys
 import idaapi
 import ida_kernwin
@@ -204,6 +205,12 @@ class MCPUIHooks(ida_kernwin.UI_Hooks):
         ida_kernwin.attach_action_to_menu(
             "Edit/Plugins/", CONFIG_ACTION_ID, idaapi.SETMENU_APP
         )
+        # 安装 SQLite 静态索引缓存写者（GUI 模式）。缓存只是加速层，
+        # 这里的任何失败都不应影响插件本身，因此在 start 内部吞掉并仅打印。
+        # headless（idalib）下由 idalib_server 负责安装，插件不重复启动，
+        # 避免两个会话争抢同一 IDB 的写权。
+        if ida_kernwin.is_idaq():
+            self.plugin._start_cache()
         # Skip autostart when running under idalib – the idalib_server manages
         # the MCP server lifecycle itself and would otherwise hit a port conflict
         # because unload_package creates a separate MCP_SERVER instance.
@@ -260,6 +267,39 @@ class MCP(idaapi.plugin_t):
         self._ui_hooks.hook()
 
         return idaapi.PLUGIN_KEEP
+
+    def _start_cache(self):
+        """在当前 IDB 上启动 SQLite 索引缓存写者（GUI 模式）。
+
+        session_id 用进程 PID 派生，与插件实例一一对应。缓存目录遵循
+        ida_mcp 包的绝对导入惯例（IDA 插件加载方式）。
+        """
+        try:
+            import idc
+
+            idb_path = idc.get_idb_path()
+            if not idb_path:
+                return
+            if TYPE_CHECKING:
+                from .ida_mcp import cache
+            else:
+                from ida_mcp import cache
+
+            cache.writer.install(idb_path, session_id=f"gui-{os.getpid()}")
+        except Exception as e:  # noqa: BLE001
+            print(f"[MCP] 缓存启动失败（按无缓存模式运行）: {e}")
+
+    def _stop_cache(self):
+        """停止缓存写者并释放写权。"""
+        try:
+            if TYPE_CHECKING:
+                from .ida_mcp import cache
+            else:
+                from ida_mcp import cache
+
+            cache.writer.shutdown()
+        except Exception:
+            pass
 
     def _unregister_instance(self):
         port = getattr(self, "_registered_port", None)
@@ -332,6 +372,7 @@ class MCP(idaapi.plugin_t):
             traceback.print_exc()
 
     def term(self):
+        self._stop_cache()
         if hasattr(self, "_ui_hooks"):
             self._ui_hooks.unhook()
         ida_kernwin.unregister_action(CONFIG_ACTION_ID)

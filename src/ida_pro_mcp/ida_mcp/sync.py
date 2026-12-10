@@ -81,7 +81,6 @@ call_stack = queue.LifoQueue()
 # restore the caller's original state — not assume a hard-coded default.
 _sync_state = threading.local()
 
-
 def get_pre_call_batch() -> int | None:
     """Return the pre-call batch state, or None if not inside a sync body.
 

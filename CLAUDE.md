@@ -22,6 +22,13 @@ Important API modules:
 - `api_debug.py`: debugger control, unsafe / low priority for tests
 - `api_python.py`: execute Python in IDA context
 - `api_resources.py`: `ida://` MCP resources
+- `cache/`: event-driven SQLite index of static IDB data (`xxx.i64.mcp.sqlite`)
+  - `writer.py`: single-writer ownership + `IDB_Hooks` incremental updates
+  - `reader.py`: read-only queries returning upstream-compatible shapes
+  - `api_core.py` query tools prefer the cache and fall back transparently
+    to the upstream live implementation. The cache is an accelerator only:
+    it must never change tool output shape or behavior. See
+    `docs/design/CACHE_REFACTOR_PLAN.md`.
 
 ## Core implementation rules
 

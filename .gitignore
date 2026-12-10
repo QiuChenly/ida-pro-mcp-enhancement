@@ -1,4 +1,4 @@
-# Python-generated files
+ Python-generated files
 __pycache__/
 *.py[oc]
 build/
@@ -22,10 +22,17 @@ venv*/
 *.id2
 *.til
 *.elf
+# SQLite 索引缓存（与 IDB 同目录同名生成）
+*.mcp.sqlite
+*.mcp.sqlite-wal
+*.mcp.sqlite-shm
 !tests/typed_fixture.elf
 
 # Generated server files
 server_generated.py
+
+# MacOS Generated
+.DS_Store
 
 # Coverage
 .coverage*
@@ -37,3 +44,6 @@ scalene-profile.json
 .mcp.json
 
 .DS_Store
+
+# 本地规划/设计笔记（不入库）
+docs/design/

@@ -10,6 +10,7 @@ import glob
 import ipaddress
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -208,14 +209,135 @@ def _find_existing_idb(file_path: str) -> str | None:
 
 
 def _get_ida_executable() -> str:
-    """Return the executable path of the current IDA process (or the
-    interpreter when not running inside IDA)."""
-    if sys.platform == "linux":
+    """Return the path of the IDA executable to launch new instances with.
+
+    Order of preference:
+    1. ``IDA_MCP_IDA_EXE`` env override (explicit operator choice);
+    2. the path saved by the installer into ``{ida_user_dir}/mcp/install.json``
+       (see ``load_install_state``) — the server process is not IDA, so it
+       must not inspect the install dirs on every launch.
+
+    Returns an empty string when nothing is known (callers report "not found");
+    never falls back to ``sys.executable``, which would pretend that a venv
+    Python is IDA.
+    """
+    override = os.environ.get("IDA_MCP_IDA_EXE", "").strip()
+    if override and os.path.isfile(override):
+        return override
+
+    saved = load_install_state().get("ida_exe", "")
+    if saved and os.path.isfile(saved):
+        return saved
+
+    return ""
+
+
+# install.json 的键：安装时探测到的 IDA GUI 可执行文件路径
+_KEY_IDA_EXE = "ida_exe"
+
+
+def _install_state_path() -> str:
+    """Return the path of the installer-written state file."""
+    return os.path.join(_get_ida_user_dir(), "mcp", "install.json")
+
+
+def load_install_state() -> dict:
+    """Load the installer state (e.g. the detected IDA executable path)."""
+    try:
+        with open(_install_state_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_install_state(updates: dict) -> str:
+    """Merge ``updates`` into the installer state file and write it atomically."""
+    path = _install_state_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    state = load_install_state()
+    state.update(updates)
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp_", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
         try:
-            return os.readlink("/proc/self/exe")
+            os.unlink(tmp_path)
         except OSError:
             pass
-    return sys.executable
+        raise
+    return path
+
+
+def find_installed_ida_exe() -> str | None:
+    """Scan the platform IDA installation dir for a launchable IDA binary.
+
+    Called once by the installer; the result is persisted so the stdio MCP
+    server never has to scan at launch time. Picks the numerically highest
+    version found in the folder name (9.10 > 9.9) and verifies the binary
+    exists so a stray folder cannot be returned.
+    """
+    names = ["ida64", "ida", "ida64.exe", "ida.exe"]
+    if sys.platform == "darwin":
+        roots = ["/Applications"]
+        suffixes = (".app",)
+    elif sys.platform == "win32":
+        roots = [
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            os.environ.get("LOCALAPPDATA", ""),
+        ]
+        suffixes = ("",)
+    else:
+        roots = [os.path.expanduser("~"), "/opt"]
+        suffixes = ("",)
+
+    candidates: list[tuple[tuple[int, ...], str]] = []
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        try:
+            entries = os.listdir(root)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.startswith("IDA"):
+                continue
+            if not entry.endswith(suffixes):
+                continue
+            base = os.path.join(root, entry)
+            search = [base]
+            if sys.platform == "darwin":
+                search.insert(0, os.path.join(base, "Contents", "MacOS"))
+            for search_dir in search:
+                for name in names:
+                    exe = os.path.join(search_dir, name)
+                    if os.path.isfile(exe) and os.access(exe, os.X_OK):
+                        candidates.append((_version_tuple(entry), exe))
+    if not candidates:
+        return None
+    # 按数值版本比较，避免 "9.9" > "9.10" 的字典序错误
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def _version_tuple(name: str) -> tuple[int, ...]:
+    """从目录名中提取版本号（如 "IDA Pro 9.5.app" → (9, 5)）用于数值排序。"""
+    return tuple(int(part) for part in re.findall(r"\d+", name))
+
+
+def save_detected_ida_exe() -> str | None:
+    """扫描并保存安装时探测到的 IDA 可执行文件路径。
+
+    供安装流程调用；返回写入的路径（未找到则为 None，且不改动已有状态）。
+    """
+    ida_exe = find_installed_ida_exe()
+    if not ida_exe:
+        return None
+    save_install_state({_KEY_IDA_EXE: ida_exe})
+    return ida_exe
 
 
 def launch_gui_instance(
@@ -231,7 +353,11 @@ def launch_gui_instance(
 
     ida_exe = _get_ida_executable()
     if not os.path.isfile(ida_exe):
-        return {"success": False, "error": f"Cannot find IDA executable: {ida_exe}"}
+        return {
+            "success": False,
+            "error": "未找到 IDA 可执行文件。请重新运行 `ida-pro-mcp --install` "
+            "以自动探测，或设置环境变量 IDA_MCP_IDA_EXE。",
+        }
 
     target = file_path
     if not new_database:
@@ -242,15 +368,42 @@ def launch_gui_instance(
     args = [ida_exe]
     if autonomous:
         args.append("-A")
-    if new_database:
+    # -c：忽略已有 IDB、重新分析，且不在“Other”加载方式下弹“Load a new file”选框；
+    # 没有 .i64（只有上次残留的 .id0/.nam）时应重建完整数据库
+    if new_database or not _find_existing_idb(target):
         args.append("-c")
     args.append(target)
 
-    before = {(i["host"], i["port"]) for i in discover_instances()}
+    existing_instances = discover_instances()
+    before = {(i["host"], i["port"]) for i in existing_instances}
+    before_pids = {i.get("pid") for i in existing_instances}
+
+    # The parent (often a uv/venv python) exports PYTHONHOME/PYTHONPATH etc.
+    # point at a different interpreter. IDA's bundled python then fails to
+    # import `encodings` and dies on startup, so strip those vars for the child.
+    child_env = dict(os.environ)
+    for var in (
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONSAFEPATH",
+        "PYTHONPLATLIBDIR",
+        "PYTHONPYCACHEPREFIX",
+        "PYTHONNOUSERSITE",
+        "PYTHONUSERBASE",
+        "VIRTUAL_ENV",
+        # uv run 会把这些指向当前 venv，泄漏给 IDA 会让其内嵌 Python 预加载
+        # 错误版本的 site/pydantic 等模块，启动后卡在加载阶段
+        "VIRTUAL_ENV_PROMPT",
+        "UV_PROJECT_ENVIRONMENT",
+        "UV_RUN_RECURSION_DEPTH",
+        "__PYVENV_LAUNCHER__",
+    ):
+        child_env.pop(var, None)
 
     try:
         subprocess.Popen(
             args,
+            env=child_env,
             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
             if sys.platform == "win32" else 0,
         )
@@ -266,7 +419,7 @@ def launch_gui_instance(
         time.sleep(1)
         for inst in discover_instances():
             key = (inst["host"], inst["port"])
-            if key not in before:
+            if key not in before and inst.get("pid") not in before_pids:
                 new_instance = inst
                 break
         if new_instance:
@@ -274,8 +427,9 @@ def launch_gui_instance(
 
     if not new_instance:
         return {
-            "success": True,
-            "message": f"IDA launched but did not register within {timeout}s.",
+            "success": False,
+            "error": f"IDA 已拉起但 {timeout}s 内未注册（可能因许可证未接受直接退出；"
+            "请先手动打开一次 IDA 接受许可，或检查 IDA 控制台报错）。",
         }
 
     return {

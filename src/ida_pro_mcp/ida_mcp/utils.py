@@ -50,8 +50,8 @@ def get_analysis_prompt() -> str | None:
 class MemoryRead(TypedDict):
     """Memory read request"""
 
-    addr: Annotated[str, "Address to read from (hex or decimal)"]
-    size: Annotated[int, "Number of bytes to read"]
+    addr: Annotated[str, "地址，支持 0x401000、401000、符号名"]
+    size: Annotated[int, "读取字节数，如 16"]
 
 
 class MemoryPatch(TypedDict):
@@ -64,8 +64,8 @@ class MemoryPatch(TypedDict):
 class IntRead(TypedDict):
     """Integer read request"""
 
-    addr: Annotated[str, "Address to read from (hex or decimal)"]
-    ty: Annotated[str, "Integer class (i8/u64/i16le/i16be/etc)"]
+    addr: Annotated[str, "地址，hex 或十进制"]
+    ty: Annotated[str, "类型: i8/u8/i16le/i16be/u32le/u64le 等。i=有符号,u=无符号,le/be=字节序"]
 
 
 class IntWrite(TypedDict):
@@ -181,9 +181,9 @@ class XrefQuery(TypedDict):
 class ListQuery(TypedDict, total=False):
     """Pagination query for listing operations"""
 
-    filter: Annotated[str, "Glob filter"]
-    offset: Annotated[int, "Start index"]
-    count: Annotated[int, "Max results (0=all)"]
+    filter: Annotated[str, "glob 过滤，如 main、*init*、空=全部"]
+    offset: Annotated[int, "起始索引，默认 0"]
+    count: Annotated[int, "返回数量，默认 50，0=全部"]
 
 
 class FunctionQuery(TypedDict, total=False):
@@ -606,10 +606,23 @@ def get_image_size() -> int:
 
 
 def parse_address(addr: str | int) -> int:
+    """Parse address from int, hex (0x...), decimal, or pure hex string.
+    Strings with 0x prefix or 6+ hex digits (no prefix) are parsed as hex;
+    shorter decimal strings (e.g. 42) stay decimal for compatibility."""
     if isinstance(addr, int):
         return addr
+    s = str(addr).strip()
     try:
-        return int(addr, 0)
+        v = int(s, 0)
+        # int(s,0) treats "401000" as decimal. For RE, "401000" often means 0x401000.
+        # If s is 6+ hex chars (no 0x), prefer hex (common address format)
+        if (
+            not s.startswith(("0x", "0X"))
+            and len(s) >= 6
+            and all(c in "0123456789abcdefABCDEF" for c in s)
+        ):
+            return int("0x" + s, 16)
+        return v
     except ValueError:
         # Try name-to-address resolution before failing
         try:
@@ -662,11 +675,12 @@ def read_int_bss_safe(ea: int, size: int) -> int:
 
 
 def normalize_list_input(value: list | str) -> list:
-    """Normalize input to list - accepts list or comma-separated string"""
+    """Normalize input to list - accepts list or comma-separated string. Strips stray quotes from JSON serialization."""
     if isinstance(value, list):
         return value
     if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
+        s = value.strip().strip('"\'')
+        return [item.strip().strip('"\'') for item in s.split(",") if item.strip()]
     return [value]
 
 

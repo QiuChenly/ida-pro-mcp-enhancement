@@ -257,6 +257,55 @@ def _primary_text_key(kind: str) -> str:
     return "name"
 
 
+def _cache_ready_idb() -> str | None:
+    """若当前 IDB 的 SQLite 索引缓存已就绪，返回其 IDB 路径，否则 None。
+
+    统一封装“取路径 + 校验就绪 + 吞异常”，供各查询工具判断是否走缓存。
+    """
+    try:
+        from .cache import reader as _cache_reader
+        from .cache.paths import get_current_idb_path
+
+        idb_path = get_current_idb_path()
+        if idb_path and _cache_reader.is_ready(idb_path):
+            return idb_path
+    except Exception:
+        pass
+    return None
+
+
+def _cached_or_collect_entities(kind: str) -> list[dict]:
+    """entity_query 专用数据源：缓存就绪时从 SQLite 读取，否则调用 _collect_entities。
+
+    names 类需要 is_import 等跨表信息，缓存不覆盖，始终走实时实现。
+    缓存的字符集需覆盖上游 ``_get_strings_cache``（ASCII + UTF-16）；
+    为空说明缓存尚未收集到字符串，回落到实时实现以免漏检。
+    """
+    idb_path = _cache_ready_idb()
+    if idb_path and kind in {"functions", "globals", "imports", "strings"}:
+        from .cache import reader as _cache_reader
+
+        if kind == "functions":
+            return _cache_reader.function_dicts(idb_path)
+        if kind == "globals":
+            return _cache_reader.global_dicts(idb_path)
+        if kind == "imports":
+            return [
+                {
+                    "kind": "import",
+                    "addr": r["addr"],
+                    "name": r["imported_name"],
+                    "module": r["module"],
+                }
+                for r in _cache_reader.import_dicts(idb_path)
+            ]
+        # kind == "strings"：为空说明缓存尚未收集到字符串，回落实时实现以免漏检
+        rows = _cache_reader.string_rows(idb_path)
+        if rows:
+            return rows
+    return _collect_entities(kind)
+
+
 def _collect_entities(kind: str) -> list[dict]:
     if kind == "functions":
         rows: list[dict] = []
@@ -509,7 +558,7 @@ def int_convert(
     ],
 ) -> list[IntConvertResult]:
     """Convert numbers to different formats"""
-    inputs = normalize_dict_list(inputs, lambda s: {"text": s, "size": 64})
+    inputs = normalize_dict_list(inputs)
 
     results = []
     for item in inputs:
@@ -580,7 +629,19 @@ def list_funcs(
 ) -> list[Page[Function]]:
     """List functions with optional filtering and offset/count pagination."""
     queries = normalize_dict_list(queries)
-    all_functions = [get_function(addr) for addr in idautils.Functions()]
+    # 优先从缓存读函数列表（一次性取全量），不可用时回落到上游逐条 get_function
+    all_functions: list[Function] | None = None
+    idb_path = _cache_ready_idb()
+    if idb_path:
+        from .cache import reader as _cache_reader
+
+        all_functions = [
+            Function(addr=r["addr"], name=r["name"], size=r["size"])
+            for r in _cache_reader.function_dicts(idb_path)
+        ]
+
+    if all_functions is None:
+        all_functions = [get_function(addr) for addr in idautils.Functions()]
 
     results = []
     for query in queries:
@@ -609,23 +670,32 @@ def func_query(
     """Query functions with richer filtering than list_funcs."""
     queries = normalize_dict_list(queries)
 
-    all_functions: list[dict] = []
-    for addr in idautils.Functions():
-        fn = idaapi.get_func(addr)
-        if not fn:
-            continue
-        size_int = fn.end_ea - fn.start_ea
-        fn_name = ida_funcs.get_func_name(fn.start_ea) or "<unnamed>"
-        has_type = ida_nalt.get_tinfo(ida_typeinf.tinfo_t(), fn.start_ea)
-        all_functions.append(
-            {
-                "addr": hex(fn.start_ea),
-                "name": fn_name,
-                "size": hex(size_int),
-                "size_int": size_int,
-                "has_type": has_type,
-            }
-        )
+    # 缓存优先：行结构与下方内联构建完全一致（addr/name/size/size_int/has_type）
+    all_functions: list[dict] | None = None
+    idb_path = _cache_ready_idb()
+    if idb_path:
+        from .cache import reader as _cache_reader
+
+        all_functions = _cache_reader.function_dicts(idb_path)
+
+    if all_functions is None:
+        all_functions = []
+        for addr in idautils.Functions():
+            fn = idaapi.get_func(addr)
+            if not fn:
+                continue
+            size_int = fn.end_ea - fn.start_ea
+            fn_name = ida_funcs.get_func_name(fn.start_ea) or "<unnamed>"
+            has_type = ida_nalt.get_tinfo(ida_typeinf.tinfo_t(), fn.start_ea)
+            all_functions.append(
+                {
+                    "addr": hex(fn.start_ea),
+                    "name": fn_name,
+                    "size": hex(size_int),
+                    "size_int": size_int,
+                    "has_type": has_type,
+                }
+            )
 
     def apply_name_regex(items: list[dict], expr: str) -> list[dict]:
         if not expr:
@@ -690,10 +760,22 @@ def list_globals(
 ) -> list[Page[Global]]:
     """List globals with optional filtering and offset/count pagination."""
     queries = normalize_dict_list(queries)
-    all_globals: list[Global] = []
-    for addr, name in idautils.Names():
-        if not idaapi.get_func(addr) and name is not None:
-            all_globals.append(Global(addr=hex(addr), name=name))
+    # 缓存优先：缓存只收录非函数命名项，与下方过滤条件等价
+    all_globals: list[Global] | None = None
+    idb_path = _cache_ready_idb()
+    if idb_path:
+        from .cache import reader as _cache_reader
+
+        all_globals = [
+            Global(addr=r["addr"], name=r["name"])
+            for r in _cache_reader.global_dicts(idb_path)
+        ]
+
+    if all_globals is None:
+        all_globals = []
+        for addr, name in idautils.Names():
+            if not idaapi.get_func(addr) and name is not None:
+                all_globals.append(Global(addr=hex(addr), name=name))
 
     results = []
     for query in queries:
@@ -737,7 +819,7 @@ def entity_query(
             )
             continue
 
-        rows = _collect_entities(kind)
+        rows = _cached_or_collect_entities(kind)
         primary_key = _primary_text_key(kind)
         filter_pattern = str(query.get("filter", "") or "")
         if filter_pattern:
@@ -819,11 +901,25 @@ def entity_query(
 @tool
 @idasync
 def imports(
-    offset: Annotated[int, "Starting pagination index (default: 0)"],
-    count: Annotated[int, "Maximum rows (0 returns all imports)"],
+    offset: Annotated[int, "起始索引，从 0 开始"],
+    count: Annotated[int, "返回数量，0 表示全部"],
 ) -> Page[Import]:
-    """List imports with module names using offset/count pagination."""
-    return paginate(_collect_imports(), offset, count)
+    """列出导入表。返回 addr, imported_name, module。用于查动态链接/API 调用。"""
+    # 缓存优先：Import 三个字段与 _collect_imports 完全一致
+    imports_list: list[Import] | None = None
+    idb_path = _cache_ready_idb()
+    if idb_path:
+        from .cache import reader as _cache_reader
+
+        imports_list = [
+            Import(addr=r["addr"], imported_name=r["imported_name"], module=r["module"])
+            for r in _cache_reader.import_dicts(idb_path)
+        ]
+
+    if imports_list is None:
+        imports_list = _collect_imports()
+
+    return paginate(imports_list, offset, count)
 
 
 @tool
@@ -893,15 +989,22 @@ def idb_save(
 @tool
 @idasync
 def find_regex(
-    pattern: Annotated[str, "Regex pattern to search for in strings"],
+    pattern: Annotated[str, "正则表达式，在 IDA 识别的字符串中搜索。例: 'error|fail'、'password'"],
     limit: Annotated[int, "Max matches (default: 30, max: 500)"] = 30,
     offset: Annotated[int, "Skip first N matches (default: 0)"] = 0,
 ) -> FindRegexResult:
-    """Search strings by case-insensitive regex with offset/limit pagination."""
+    """在二进制字符串中按正则搜索。返回 addr,string。不区分大小写。用于找硬编码字符串。"""
     if limit <= 0:
         limit = 30
     if limit > 500:
         limit = 500
+
+    # 优先走 SQLite 索引；缓存不可用（未建好/过期/异常）时透明回落到上游实时实现
+    idb_path = _cache_ready_idb()
+    if idb_path:
+        from .cache import reader as _cache_reader
+
+        return _cache_reader.find_regex(idb_path, pattern, limit, offset)  # type: ignore[return-value]
 
     matches = []
     regex = re.compile(pattern, re.IGNORECASE)
@@ -1143,3 +1246,39 @@ def search_text(
         cursor = {"done": True}
 
     return {"n": len(hits), "hits": hits, "cursor": cursor}
+
+
+@tool
+@idasync
+def refresh_index_cache() -> dict:
+    """强制重建当前 IDB 的 SQLite 索引缓存（全量重新收集并落盘）。
+
+    正常情况下缓存由 IDB 事件实时增量维护，无需手动调用；
+    此工具用于兜底：当怀疑缓存与 IDB 不一致（例如外部工具直接改写了 IDB）
+    时强制全量重建。缓存未启用时返回 ok=False。
+    """
+    try:
+        from .cache import writer
+
+        ok = writer.request_refresh()
+        return {"ok": ok, "message": "索引缓存已重建" if ok else "缓存未启用，未执行重建"}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)}
+
+
+@tool
+def open_binary(
+    path: Annotated[str, "Path to the binary (or existing IDB) to analyze"],
+    timeout: Annotated[int, "Seconds to wait for the new instance to register (0=don't wait)"] = 60,
+) -> dict:
+    """Launch a new IDA instance with -A (autonomous) to open and analyze `path`.
+
+    Use this when no IDA instance has the target open yet. The spawned process
+    loads the full plugin (server, discovery, SQLite index cache) and registers
+    itself, so the returned instance becomes callable through this same MCP
+    server once it appears in discovery.
+    """
+    # 直接复用上游的 discovery 实现：autonomous=True 会加 -A 静默启动
+    from .discovery import launch_gui_instance
+
+    return dict(launch_gui_instance(path, autonomous=True, timeout=timeout))

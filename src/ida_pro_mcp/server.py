@@ -125,7 +125,10 @@ def _proxy_output_download(path: str) -> tuple[int, str, list[tuple[str, str]], 
 
 
 def dispatch_proxy(request: dict | str | bytes | bytearray) -> JsonRpcResponse | None:
-    """Dispatch JSON-RPC requests by proxying everything (except initialize/notifications) to IDA."""
+    """Dispatch JSON-RPC requests by proxying everything (except lifecycle/notification) to IDA.
+
+    open_binary 例外：IDA 未运行时由本进程直接拉起实例并分析（不代理）。
+    """
     if not isinstance(request, dict):
         request_obj: JsonRpcRequest = json.loads(request)
     else:
@@ -304,6 +307,14 @@ def main():
         action="store_true",
         help="List all available MCP client targets",
     )
+    # headless 运行模式：可直接由 MCP 客户端作为 stdio 服务启动（ida-pro-mcp headless），
+    # 不代理 GUI，由 idalib supervisor 拉起 worker。参数解析交给 supervisor。
+    if sys.argv[1:2] == ["headless"]:
+        from .idalib_supervisor import main as supervisor_main
+
+        supervisor_main(sys.argv[2:])
+        return
+
     args = parser.parse_args()
 
     # Handle --list-clients independently
